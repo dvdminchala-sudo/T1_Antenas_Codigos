@@ -1,0 +1,382 @@
+import serial
+import numpy as np
+import matplotlib.pyplot as plt
+import threading
+from collections import deque
+import tkinter as tk
+from tkinter import ttk
+import time
+import re
+
+# Configuración
+SERIAL_PORT = 'COM5'
+BAUD_RATE = 230400
+BUFFER_SIZE = 1000
+
+# Configuración OLED
+OLED_PORT = 'COM7'  # Puerto del ESP32 OLED
+OLED_BAUD = 115200
+oled_serial = None
+
+# Parámetros FMCW del radar
+BW = 250e6  # 250 MHz
+fc = 24.125e9  # 24.125 GHz
+c = 3e8  # Velocidad de la luz
+
+# Variables globales
+adc_data = deque(maxlen=BUFFER_SIZE)
+sync_data = deque(maxlen=BUFFER_SIZE)
+running = True
+
+# Arrays para procesamiento FMCW
+up_chirp_data = []
+down_chirp_data = []
+current_chirp = []
+last_sync_state = None
+chirp_count = 0
+
+# Para filtrado de sync
+sync_filter_window = deque(maxlen=5)  # Ventana de filtrado
+
+# Para interfaz Tkinter
+current_distance = 0.0
+current_velocity = 0.0
+current_status = "Esperando datos..."
+current_direction = "Detectando..."
+
+def init_oled_connection():
+    """Inicializa la conexión serial con el ESP32 OLED"""
+    global oled_serial
+    try:
+        oled_serial = serial.Serial(OLED_PORT, OLED_BAUD, timeout=1)
+        print(f"Conexión OLED establecida en {OLED_PORT}")
+        return True
+    except Exception as e:
+        print(f"Error conectando OLED: {e}")
+        return False
+
+def send_to_oled(distance, velocity, direction):
+    """Envía datos al ESP32 para mostrar en OLED"""
+    global oled_serial
+    if oled_serial and oled_serial.is_open:
+        try:
+            # Formato: "distancia,velocidad,direccion"
+            data_string = f"{distance:.2f},{velocity:.2f},{direction}\n"
+            oled_serial.write(data_string.encode('utf-8'))
+            #print(f"Enviado a OLED: {data_string.strip()}")
+        except Exception as e:
+            print(f"Error enviando a OLED: {e}")
+
+def parse_serial_line(line):
+    """Parsea la línea del serial y extrae los valores ADC y SYNC"""
+    line = line.strip()
+    numbers = re.findall(r'\d+', line)
+    
+    if len(numbers) >= 2:
+        try:
+            adc_val = int(numbers[0])
+            sync_val = int(numbers[1])
+            return adc_val, sync_val
+        except ValueError:
+            return None, None
+    else:
+        return None, None
+
+def filter_sync_signal(sync_val):
+    """Filtra la señal de sync para eliminar ruido"""
+    sync_filter_window.append(sync_val)
+    
+    # Si tenemos suficientes muestras, usar mediana
+    if len(sync_filter_window) == sync_filter_window.maxlen:
+        return int(np.median(sync_filter_window))
+    else:
+        return sync_val
+
+def read_serial():
+    """Hilo para leer datos del puerto serial"""
+    global adc_data, sync_data, running, last_sync_state, current_chirp
+    
+    try:
+        ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=1)
+        print("Leyendo datos...")
+        
+        while running:
+            if ser.in_waiting:
+                try:
+                    line = ser.readline().decode('utf-8', errors='ignore').strip()
+                    
+                    if line and not line.startswith('#'):
+                        adc_val, sync_val = parse_serial_line(line)
+                        
+                        if adc_val is not None and sync_val is not None:
+                            # Filtrar señal de sync
+                            filtered_sync = filter_sync_signal(sync_val)
+                            
+                            adc_data.append(adc_val)
+                            sync_data.append(filtered_sync)
+                            
+                            # Procesar para detección de chirps
+                            process_fmcw_data(adc_val, filtered_sync)
+                        
+                except Exception as e:
+                    continue
+                        
+    except Exception as e:
+        print(f"Error en conexión serial: {e}")
+    finally:
+        if 'ser' in locals():
+            ser.close()
+
+def process_fmcw_data(adc_val, sync_val):
+    """Procesa datos para detectar chirps y calcular FFT"""
+    global last_sync_state, current_chirp, up_chirp_data, down_chirp_data, chirp_count
+    
+    # Detectar transiciones de la señal de sincronismo
+    if last_sync_state is not None:
+        # Transición de 0 a 1: inicio de chirp de subida (FIN de chirp de bajada)
+        if last_sync_state == 0 and sync_val == 1:
+            if len(current_chirp) > 20:  # Chirp válido debe tener suficientes muestras
+                # Este es el final del chirp de bajada, guardarlo
+                down_chirp_data = current_chirp.copy()
+                process_complete_chirp()  # Procesar cuando tenemos ambos chirps
+            # Resetear para nuevo chirp de subida
+            current_chirp = []
+            
+        # Transición de 1 a 0: inicio de chirp de bajada (FIN de chirp de subida)  
+        elif last_sync_state == 1 and sync_val == 0:
+            if len(current_chirp) > 20:
+                # Este es el final del chirp de subida, guardarlo
+                up_chirp_data = current_chirp.copy()
+            # Resetear para nuevo chirp de bajada
+            current_chirp = []
+    
+    # Agregar dato al chirp actual
+    current_chirp.append(adc_val)
+    last_sync_state = sync_val
+
+def process_complete_chirp():
+    """Procesa un chirp completo cuando tenemos ambos (up y down)"""
+    global up_chirp_data, down_chirp_data, chirp_count, current_distance, current_velocity, current_status
+    
+    if len(up_chirp_data) > 20 and len(down_chirp_data) > 20:
+        chirp_count += 1
+        
+        # Validar que los chirps tengan tamaños similares (máximo 30% de diferencia)
+        size_ratio = max(len(up_chirp_data), len(down_chirp_data)) / min(len(up_chirp_data), len(down_chirp_data))
+        if size_ratio > 1.3:
+            current_status = f"Error: Chirps de tamaño diferente (ratio: {size_ratio:.2f})"
+            return
+        
+        # Tomar el 70% de muestras intermedias (eliminar 15% inicial y 15% final)
+        up_start = int(len(up_chirp_data) * 0.15)
+        up_end = int(len(up_chirp_data) * 0.85)
+        down_start = int(len(down_chirp_data) * 0.15)
+        down_end = int(len(down_chirp_data) * 0.85)
+        
+        up_chirp_mid = up_chirp_data[up_start:up_end]
+        down_chirp_mid = down_chirp_data[down_start:down_end]
+        
+        # Asegurarnos que tienen la misma longitud (tomar el mínimo)
+        min_len = min(len(up_chirp_mid), len(down_chirp_mid))
+        up_chirp = up_chirp_mid[:min_len]
+        down_chirp = down_chirp_mid[:min_len]
+        
+        if min_len < 10:  # Muy pocas muestras válidas
+            current_status = "Error: Muy pocas muestras después de filtrado"
+            return
+        
+        # Calcular FFT y encontrar picos
+        f_up, peak_up = find_peak_frequency(up_chirp)
+        f_down, peak_down = find_peak_frequency(down_chirp)
+        
+        # Calcular distancia y velocidad
+        distance, velocity = calculate_distance_velocity(f_up, f_down)
+        
+        # Actualizar variables para la interfaz
+        current_distance = distance
+        current_velocity = velocity
+        current_status = f"Chirp {chirp_count}: {len(up_chirp)} muestras - OK"
+        
+        # ENVIAR DATOS AL OLED - NUEVA LÍNEA
+        send_to_oled(current_distance, current_velocity, current_direction)
+        
+        # Resetear arrays para próximo ciclo
+        up_chirp_data = []
+        down_chirp_data = []
+
+def find_peak_frequency(chirp_data, fs=5000):
+    """Encuentra la frecuencia pico en la FFT del chirp"""
+    # Remover DC offset
+    chirp_data = np.array(chirp_data) - np.mean(chirp_data)
+    
+    # Aplicar ventana para reducir leakage
+    windowed_data = chirp_data * np.hanning(len(chirp_data))
+    
+    # Calcular FFT
+    fft_data = np.fft.fft(windowed_data)
+    fft_freq = np.fft.fftfreq(len(chirp_data), 1/fs)
+    
+    # Tomar solo la mitad positiva
+    positive_freq = fft_freq[:len(fft_freq)//2]
+    positive_fft = np.abs(fft_data[:len(fft_data)//2])
+    
+    # Encontrar el pico principal (excluir DC)
+    valid_indices = np.where(positive_freq > 1)[0]
+    if len(valid_indices) > 0:
+        peak_idx = valid_indices[np.argmax(positive_fft[valid_indices])]
+        peak_freq = positive_freq[peak_idx]
+    else:
+        peak_freq = 0
+    
+    return abs(peak_freq), np.max(positive_fft)
+
+def calculate_distance_velocity(f_up, f_down):
+    """Calcula distancia y velocidad a partir de las frecuencias de beat"""
+    T_chirp = 0.05  # Tiempo del chirp en segundos
+    
+    # Calcular frecuencia beat y Doppler
+    f_beat = (abs(f_up) + abs(f_down)) / 2
+    f_doppler = (abs(f_up) - abs(f_down)) / 2
+    
+    # Calcular distancia (R)
+    distance = ((f_beat * c * T_chirp) / (2 * BW)*0.1)+0.059
+    
+    # Calcular velocidad (v)
+    velocity = (f_doppler * c) / (2 * fc)
+    
+        # Determinar dirección
+    global current_direction
+    if velocity > 0.1:  # Umbral para evitar ruido
+        current_direction = "OBJETO ALEJÁNDOSE"
+    elif velocity < -0.1:
+        current_direction = "OBJETO ACERCÁNDOSE"
+    else:
+        current_direction = "OBJETO ESTÁTICO"
+
+    return distance, velocity
+
+def update_gui():
+    """Actualiza la interfaz gráfica con los valores actuales"""
+    distance_label.config(text=f"Distancia: {current_distance:.3f} m")
+    velocity_label.config(text=f"Velocidad: {current_velocity:.3f} m/s")
+    status_label.config(text=f"Estado: {current_status}")
+    chirp_count_label.config(text=f"Chirps procesados: {chirp_count}")
+    direction_label.config(text=f"Dirección: {current_direction}")
+
+    # Programar próxima actualización
+    if running:
+        root.after(100, update_gui)
+
+def create_gui():
+    """Crea la interfaz gráfica con Tkinter"""
+    global root, distance_label, velocity_label, status_label, chirp_count_label, direction_label
+    root = tk.Tk()
+    root.title("Sistema de Radar FMCW")
+    root.geometry("400x300")
+    
+    # Configurar estilo
+    style = ttk.Style()
+    style.configure("TLabel", font=("Arial", 12))
+    style.configure("Title.TLabel", font=("Arial", 16, "bold"))
+    
+    # Título
+    title_label = ttk.Label(root, text="MEDIDOR DE DISTANCIA Y VELOCIDAD", style="Title.TLabel")
+    title_label.pack(pady=20)
+    
+    # Labels para mostrar datos
+    distance_label = ttk.Label(root, text="Distancia: --.-- m")
+    distance_label.pack(pady=10)
+    
+    velocity_label = ttk.Label(root, text="Velocidad: --.-- m/s")
+    velocity_label.pack(pady=10)
+    
+    status_label = ttk.Label(root, text="Estado: Esperando datos...")
+    status_label.pack(pady=10)
+    
+    chirp_count_label = ttk.Label(root, text="Chirps procesados: 0")
+    chirp_count_label.pack(pady=10)
+    
+    direction_label = ttk.Label(root, text="Dirección: Detectando...", font=("Arial", 12, "bold"))
+    direction_label.pack(pady=10)
+
+    # Botón para salir
+    exit_button = ttk.Button(root, text="Salir", command=stop_program)
+    exit_button.pack(pady=20)
+    
+    return root
+
+def stop_program():
+    """Detiene el programa"""
+    global running, oled_serial
+    running = False
+    # Cerrar conexión OLED
+    if oled_serial and oled_serial.is_open:
+        oled_serial.close()
+    root.quit()
+    root.destroy()
+
+def plot_realtime():
+    """Función de plotting en tiempo real (opcional)"""
+    plt.ion()
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 6))
+    
+    ax1.set_title('SEÑAL ADC - TIEMPO REAL')
+    ax1.set_ylabel('Valor ADC')
+    ax1.set_ylim(0, 4096)
+    ax1.grid(True, alpha=0.3)
+    
+    ax2.set_title('SEÑAL DE SINCRONISMO FILTRADA')
+    ax2.set_ylabel('Estado')
+    ax2.set_ylim(-0.1, 1.1)
+    ax2.set_yticks([0, 1])
+    ax2.grid(True, alpha=0.3)
+    
+    line1, = ax1.plot([], [], 'b-', linewidth=0.8)
+    line2, = ax2.plot([], [], 'r-', linewidth=1)
+    
+    try:
+        while running:
+            if len(adc_data) > 0:
+                x_data = range(len(adc_data))
+                
+                line1.set_data(x_data, adc_data)
+                line2.set_data(x_data, sync_data)
+                
+                ax1.set_xlim(0, len(adc_data))
+                ax2.set_xlim(0, len(adc_data))
+                
+                fig.canvas.draw()
+                fig.canvas.flush_events()
+                
+            plt.pause(0.01)
+            
+    except KeyboardInterrupt:
+        pass
+    finally:
+        plt.close('all')
+
+if __name__ == "__main__":
+    # Inicializar conexión OLED
+    init_oled_connection()
+    
+    # Iniciar hilo de serial
+    serial_thread = threading.Thread(target=read_serial)
+    serial_thread.daemon = True
+    serial_thread.start()
+    
+    # Esperar un poco para que empiecen a llegar datos
+    time.sleep(2)
+    
+    # Crear y ejecutar interfaz gráfica
+    root = create_gui()
+    
+    # Iniciar actualización de la GUI
+    root.after(100, update_gui)
+    
+    # Ejecutar la interfaz
+    try:
+        root.mainloop()
+    except KeyboardInterrupt:
+        print("\nDeteniendo...")
+    finally:
+        running = False

@@ -1,0 +1,122 @@
+// =============================================================
+// Adquisición FMCW con ESP32 usando TIMER por hardware
+// - Muestra salida IF del radar en ADC
+// - Lee señal cuadrada de sincronismo
+// - Envía: ADC_VALUE,SQUARE_STATE
+//   SQUARE_STATE = 1 -> tramo de subida del chirp
+//   SQUARE_STATE = 0 -> tramo de bajada del chirp
+// =============================================================
+
+#include <Arduino.h>
+
+// ------------ CONFIGURACIÓN DE PINES -------------------------
+const int ADC_PIN  = 36;   // Salida analógica del radar (ADC1_CH6, solo entrada)
+const int SYNC_PIN = 4;   // Señal cuadrada de sincronismo (digital)
+
+// ------------ CONFIGURACIÓN DE MUESTREO ----------------------
+// Frecuencia de muestreo (ajusta según lo que necesites)
+const uint32_t SAMPLE_RATE_HZ   = 5000;          // 10 kHz
+const uint32_t TIMER_TICK_US    = 1000000UL / SAMPLE_RATE_HZ;
+
+// Tamaño del buffer circular
+const uint16_t BUFFER_SIZE = 512;
+
+// Velocidad del puerto serie
+const uint32_t SERIAL_BAUD = 230400;
+
+// ------------ VARIABLES GLOBALES -----------------------------
+volatile uint16_t adcBuffer[BUFFER_SIZE];
+volatile uint8_t  syncBuffer[BUFFER_SIZE];
+volatile uint16_t headIndex = 0;
+volatile bool bufferWrapped = false;
+
+hw_timer_t *timer = nullptr;
+portMUX_TYPE timerMux = portMUX_INITIALIZER_UNLOCKED;
+
+// ------------ RUTINA DE INTERRUPCIÓN DEL TIMER ---------------
+void IRAM_ATTR onTimer() {
+  portENTER_CRITICAL_ISR(&timerMux);
+
+  uint16_t idx = headIndex;
+
+  // Leer ADC y señal cuadrada
+  uint16_t adcValue = analogRead(ADC_PIN);   // 0–4095 (12 bits)
+  uint8_t  syncVal  = digitalRead(SYNC_PIN); // 0 o 1
+
+  adcBuffer[idx]  = adcValue;
+  syncBuffer[idx] = syncVal;
+
+  headIndex++;
+  if (headIndex >= BUFFER_SIZE) {
+    headIndex = 0;
+    bufferWrapped = true;   // se completó al menos una vuelta del buffer
+  }
+
+  portEXIT_CRITICAL_ISR(&timerMux);
+}
+
+// ---------------------- SETUP --------------------------------
+void setup() {
+  Serial.begin(SERIAL_BAUD);
+  delay(1000);
+
+  // Configuración de ADC
+  analogReadResolution(12);                      // 12 bits
+  analogSetPinAttenuation(ADC_PIN, ADC_11db);    // hasta ~3.3 V
+  pinMode(ADC_PIN, INPUT);
+
+  // Pin de sincronismo
+  pinMode(SYNC_PIN, INPUT);
+
+  // Configuración del TIMER
+  // APB = 80 MHz; prescaler = 80 -> 1 MHz (1 tick = 1 us)
+  timer = timerBegin(0, 80, true);
+  timerAttachInterrupt(timer, &onTimer, true);
+  timerAlarmWrite(timer, TIMER_TICK_US, true);   // dispara cada TIMER_TICK_US
+  timerAlarmEnable(timer);
+
+  Serial.println("# ESP32 FMCW acquisition (timer-based)");
+  Serial.println("# Formato: ADC_VALUE,SQUARE_STATE");
+  Serial.println("# SQUARE_STATE = 1 (subida), 0 (bajada)");
+}
+
+// ---------------------- LOOP ---------------------------------
+void loop() {
+  static uint16_t tailIndex = 0;   // índice desde donde leemos en el loop
+
+  uint16_t localHead;
+  bool localWrapped;
+
+  // Copiamos índices bajo sección crítica para no chocar con la ISR
+  portENTER_CRITICAL(&timerMux);
+  localHead    = headIndex;
+  localWrapped = bufferWrapped;
+  bufferWrapped = false;           // se limpia el flag, si estaba activo
+  portEXIT_CRITICAL(&timerMux);
+
+  // Leemos hasta ponernos al día con headIndex
+  while (tailIndex != localHead || localWrapped) {
+    uint16_t adcVal;
+    uint8_t syncVal;
+
+    portENTER_CRITICAL(&timerMux);
+    adcVal  = adcBuffer[tailIndex];
+    syncVal = syncBuffer[tailIndex];
+
+    tailIndex++;
+    if (tailIndex >= BUFFER_SIZE) {
+      tailIndex = 0;
+      localWrapped = false;  // ya dimos la vuelta completa
+    }
+    portEXIT_CRITICAL(&timerMux);
+
+    // Envío por Serial: ADC,SYNC
+    Serial.print(adcVal);
+    Serial.print(',');
+    Serial.println(syncVal);
+  }
+
+  // Puedes poner aquí un pequeño delay si lo ves necesario,
+  // pero normalmente se deja sin delay para no frenar la transmisión.
+  // delay(1);
+}
